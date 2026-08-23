@@ -1,4 +1,8 @@
 #![warn(clippy::pedantic, clippy::unwrap_used, clippy::expect_used)]
+// `unwrap`/`expect` stay forbidden in library code, but are the clearest way to
+// assert inside a test. This matches the project's stated testing policy: panic
+// helpers are acceptable in tests, never in production code.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![allow(
     non_upper_case_globals,
     clippy::iter_without_into_iter,
@@ -74,7 +78,9 @@ pub mod coordinator;
 pub mod crypto;
 pub mod encode;
 pub mod event;
+pub mod wire;
 
 pub use coordinator::{Coordinator, InProcCoordinator};
 pub use crypto::{CardCrypto, ElGamalCrypto, MpError, PlaintextCrypto};
 pub use event::{EventPayload, Hash, RevealTarget, Seat, SignedEvent};
+pub use wire::{Wire, WireError};

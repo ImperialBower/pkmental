@@ -12,7 +12,7 @@ categories = ["cryptography", "game-development"]
 [dependencies]
 # pkcore supplies the canonical 52-card universe (Card, DECK_ARRAY) that fixes
 # the card <-> group-element bijection. The engine itself stays crypto-free.
-pkcore = { path = "../pkcore" }
+pkcore = { path = "../pkcore", default-features = false }
 
 # arkworks: elliptic-curve + field primitives. Pallas is a prime-order curve
 # (no cofactor), which keeps the threshold-ElGamal / Chaum–Pedersen algebra clean.

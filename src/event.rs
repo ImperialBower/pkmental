@@ -19,6 +19,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::crypto::CardCrypto;
+use crate::wire::{Wire, WireError};
 
 /// A seat index at the table.
 pub type Seat = u8;
@@ -154,9 +155,186 @@ impl SignedEvent {
     }
 }
 
+/// Payload tag bytes. Stable across versions: never renumber, only append.
+const TAG_KEY_SHARE: u8 = 0;
+const TAG_DECK_INIT: u8 = 1;
+const TAG_SHUFFLE: u8 = 2;
+const TAG_REVEAL: u8 = 3;
+const TAG_ACTION: u8 = 4;
+
+const TARGET_TO_ALL: u8 = 0;
+const TARGET_TO_SEAT: u8 = 1;
+
+impl Wire for RevealTarget {
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::ToAll => TARGET_TO_ALL.write(out),
+            Self::ToSeat(seat) => {
+                TARGET_TO_SEAT.write(out);
+                seat.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        match u8::read(input)? {
+            TARGET_TO_ALL => Ok(Self::ToAll),
+            TARGET_TO_SEAT => Ok(Self::ToSeat(Seat::read(input)?)),
+            tag => Err(WireError::UnknownTag {
+                kind: "RevealTarget",
+                tag,
+            }),
+        }
+    }
+}
+
+impl<C, A> Wire for EventPayload<C, A>
+where
+    C: CardCrypto,
+    C::PublicKey: Wire,
+    C::KeyProof: Wire,
+    C::MaskedCard: Wire,
+    C::ShuffleProof: Wire,
+    C::RevealToken: Wire,
+    A: Wire,
+{
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::KeyShare { seat, pk, proof } => {
+                TAG_KEY_SHARE.write(out);
+                seat.write(out);
+                pk.write(out);
+                proof.write(out);
+            }
+            Self::DeckInit { deck } => {
+                TAG_DECK_INIT.write(out);
+                deck.write(out);
+            }
+            Self::Shuffle { seat, deck, proof } => {
+                TAG_SHUFFLE.write(out);
+                seat.write(out);
+                deck.write(out);
+                proof.write(out);
+            }
+            Self::Reveal {
+                seat,
+                slot,
+                target,
+                token,
+            } => {
+                TAG_REVEAL.write(out);
+                seat.write(out);
+                slot.write(out);
+                target.write(out);
+                token.write(out);
+            }
+            Self::Action(action) => {
+                TAG_ACTION.write(out);
+                action.write(out);
+            }
+        }
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        match u8::read(input)? {
+            TAG_KEY_SHARE => Ok(Self::KeyShare {
+                seat: Seat::read(input)?,
+                pk: C::PublicKey::read(input)?,
+                proof: C::KeyProof::read(input)?,
+            }),
+            TAG_DECK_INIT => Ok(Self::DeckInit {
+                deck: Vec::<C::MaskedCard>::read(input)?,
+            }),
+            TAG_SHUFFLE => Ok(Self::Shuffle {
+                seat: Seat::read(input)?,
+                deck: Vec::<C::MaskedCard>::read(input)?,
+                proof: C::ShuffleProof::read(input)?,
+            }),
+            TAG_REVEAL => Ok(Self::Reveal {
+                seat: Seat::read(input)?,
+                slot: usize::read(input)?,
+                target: RevealTarget::read(input)?,
+                token: C::RevealToken::read(input)?,
+            }),
+            TAG_ACTION => Ok(Self::Action(A::read(input)?)),
+            tag => Err(WireError::UnknownTag {
+                kind: "EventPayload",
+                tag,
+            }),
+        }
+    }
+}
+
+impl<C, A> EventPayload<C, A>
+where
+    C: CardCrypto,
+    C::PublicKey: Wire,
+    C::KeyProof: Wire,
+    C::MaskedCard: Wire,
+    C::ShuffleProof: Wire,
+    C::RevealToken: Wire,
+    A: Wire,
+{
+    /// Encode this payload to the bytes a [`SignedEvent`] carries and signs.
+    ///
+    /// # Examples
+    /// ```
+    /// use pkmental::{CardCrypto, ElGamalCrypto, EventPayload};
+    ///
+    /// let mut rng = ark_std::test_rng();
+    /// let crypto = ElGamalCrypto::new();
+    /// let (_sk, pk, proof) = crypto.keygen(&mut rng);
+    ///
+    /// let payload: EventPayload<ElGamalCrypto> =
+    ///     EventPayload::KeyShare { seat: 0, pk, proof };
+    /// assert!(!payload.to_bytes().is_empty());
+    /// ```
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write(&mut out);
+        out
+    }
+
+    /// Decode a payload from the bytes of a [`SignedEvent`].
+    ///
+    /// Strict: trailing bytes are rejected, so a peer cannot append data that
+    /// the author never signed for.
+    ///
+    /// # Errors
+    /// Returns [`WireError`] if the bytes are truncated, carry an unknown tag,
+    /// contain a malformed curve point, or have anything left over at the end.
+    ///
+    /// # Examples
+    /// ```
+    /// use pkmental::{CardCrypto, ElGamalCrypto, EventPayload};
+    ///
+    /// let mut rng = ark_std::test_rng();
+    /// let crypto = ElGamalCrypto::new();
+    /// let (_sk, pk, proof) = crypto.keygen(&mut rng);
+    ///
+    /// let payload: EventPayload<ElGamalCrypto> =
+    ///     EventPayload::KeyShare { seat: 2, pk, proof };
+    /// let bytes = payload.to_bytes();
+    ///
+    /// let decoded = EventPayload::<ElGamalCrypto>::from_bytes(&bytes).unwrap();
+    /// assert!(matches!(decoded, EventPayload::KeyShare { seat: 2, .. }));
+    /// ```
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut cursor = bytes;
+        let value = Self::read(&mut cursor)?;
+        if cursor.is_empty() {
+            Ok(value)
+        } else {
+            Err(WireError::TrailingBytes(cursor.len()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::ElGamalCrypto;
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
@@ -190,5 +368,92 @@ mod tests {
         let b = SignedEvent::create(1, a.chain_hash(), 0, b"b".to_vec(), &k);
         assert_ne!(a.chain_hash(), b.chain_hash());
         assert_eq!(b.prev_hash, a.chain_hash());
+    }
+
+    #[test]
+    fn key_share_payload_round_trips_through_bytes() {
+        let mut rng = ark_std::test_rng();
+        let crypto = ElGamalCrypto::new();
+        let (_sk, pk, proof) = crypto.keygen(&mut rng);
+
+        let payload: EventPayload<ElGamalCrypto> = EventPayload::KeyShare {
+            seat: 3,
+            pk,
+            proof: proof.clone(),
+        };
+        let bytes = payload.to_bytes();
+        let back = EventPayload::<ElGamalCrypto>::from_bytes(&bytes).expect("payload decodes");
+
+        match back {
+            EventPayload::KeyShare {
+                seat,
+                pk: pk_back,
+                proof: proof_back,
+            } => {
+                assert_eq!(seat, 3);
+                assert_eq!(pk_back, pk);
+                assert_eq!(proof_back, proof);
+            }
+            _ => panic!("decoded the wrong variant"),
+        }
+    }
+
+    #[test]
+    fn action_payload_carries_its_generic_engine_action() {
+        // `A` stands in for the engine's action type (`pkcore`'s `TableAction`).
+        // A non-trivial `A` is what proves the slot is really encoded: with the
+        // unit type the variant would round-trip even if `A` were dropped.
+        let payload: EventPayload<ElGamalCrypto, u64> = EventPayload::Action(9_876_543_210);
+        let bytes = payload.to_bytes();
+        let back = EventPayload::<ElGamalCrypto, u64>::from_bytes(&bytes).expect("payload decodes");
+
+        match back {
+            EventPayload::Action(action) => assert_eq!(action, 9_876_543_210),
+            _ => panic!("decoded the wrong variant"),
+        }
+    }
+
+    #[test]
+    fn shuffle_payload_round_trips_and_its_proof_still_verifies() {
+        let mut rng = ark_std::test_rng();
+        let crypto = ElGamalCrypto::new();
+        let (_sk, pk, _) = crypto.keygen(&mut rng);
+        let agg = crypto.aggregate(&[pk]);
+
+        // A short deck keeps the cut-and-choose proof cheap in debug builds;
+        // the encoding is length-driven, so 4 cards exercise it as well as 52.
+        let deck: Vec<_> = pkcore::deck::DECK_ARRAY[..4]
+            .iter()
+            .map(|&c| crypto.mask(&agg, &crypto.encode(c), &mut rng).0)
+            .collect();
+        let (shuffled, proof) = crypto.shuffle(&agg, &deck, &mut rng);
+
+        let payload: EventPayload<ElGamalCrypto> = EventPayload::Shuffle {
+            seat: 1,
+            deck: shuffled.clone(),
+            proof,
+        };
+        let bytes = payload.to_bytes();
+        let back = EventPayload::<ElGamalCrypto>::from_bytes(&bytes).expect("payload decodes");
+
+        match back {
+            EventPayload::Shuffle {
+                seat,
+                deck: deck_back,
+                proof: proof_back,
+            } => {
+                assert_eq!(seat, 1);
+                assert_eq!(deck_back, shuffled);
+                // The point of the round trip: a proof that travelled as bytes
+                // must still convince a verifier.
+                assert!(
+                    crypto
+                        .verify_shuffle(&agg, &deck, &deck_back, &proof_back)
+                        .is_ok(),
+                    "decoded shuffle proof must still verify"
+                );
+            }
+            _ => panic!("decoded the wrong variant"),
+        }
     }
 }

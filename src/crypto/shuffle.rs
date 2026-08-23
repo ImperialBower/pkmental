@@ -27,6 +27,7 @@ use rand::RngCore;
 use super::MpError;
 use super::elgamal::{AggregateKey, ElGamalCrypto, MaskedCard};
 use super::sigma::fiat_shamir_bits;
+use crate::wire::{Wire, WireError};
 
 /// Number of cut-and-choose rounds; soundness error is `2^-ROUNDS`.
 pub const ROUNDS: usize = 40;
@@ -227,6 +228,34 @@ pub fn verify(
         }
     }
     Ok(())
+}
+
+impl Wire for RoundResponse {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.perm.write(out);
+        self.rand.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            perm: Vec::<usize>::read(input)?,
+            rand: Vec::<Fr>::read(input)?,
+        })
+    }
+}
+
+impl Wire for ShuffleProof {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.intermediates.write(out);
+        self.responses.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            intermediates: Vec::<Vec<MaskedCard>>::read(input)?,
+            responses: Vec::<RoundResponse>::read(input)?,
+        })
+    }
 }
 
 #[cfg(test)]

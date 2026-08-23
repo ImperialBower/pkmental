@@ -24,6 +24,7 @@ use super::shuffle::{self, ShuffleProof as InnerShuffleProof};
 use super::sigma::{DleqProof, SchnorrProof, generator};
 use super::{CardCrypto, MpError};
 use crate::encode::{decode_point, encode_point};
+use crate::wire::{Wire, WireError};
 
 /// A player's secret key share `x_i`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +223,44 @@ impl CardCrypto for ElGamalCrypto {
         Ok(MaskedCard {
             c1: c.c1,
             c2: c.c2 - sum,
+        })
+    }
+}
+
+impl Wire for PublicKey {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.0.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self(Projective::read(input)?))
+    }
+}
+
+impl Wire for MaskedCard {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.c1.write(out);
+        self.c2.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            c1: Projective::read(input)?,
+            c2: Projective::read(input)?,
+        })
+    }
+}
+
+impl Wire for RevealToken {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.d.write(out);
+        self.proof.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            d: Projective::read(input)?,
+            proof: DleqProof::read(input)?,
         })
     }
 }

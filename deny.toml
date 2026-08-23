@@ -8,21 +8,33 @@
 db-path = "~/.cargo/advisory-db"
 # The url(s) of the advisory databases to use
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# The lint level for crates that have been yanked from their source registry
-yanked = "deny"
+# The lint level for crates that have been yanked from their source registry.
+#
+# WARN, not DENY: the only yanked crate in our graph is `spin 0.9.8`, reached
+# through `pkcore -> cardpack -> fluent-templates -> flume -> spin`. Nothing in
+# `pkmental` selects it and no semver-compatible bump is available to us, so
+# denying it would fail CI over a transitive dependency we cannot influence.
+# Revisit when `cardpack` updates `fluent-templates`.
+yanked = "warn"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
-ignore = []
+ignore = [
+    # crossbeam-epoch 0.9.18 — invalid pointer dereference in the `fmt::Pointer`
+    # impl for `Atomic`/`Shared`. Reached only transitively, via
+    # `cardpack -> fluent-templates -> {flume, ignore} -> crossbeam-deque`.
+    # `pkmental` never constructs a `crossbeam` `Atomic`/`Shared`, let alone
+    # formats one with `{:p}`, so the vulnerable path is unreachable from this
+    # crate. Remove this entry once `cardpack` pulls a patched crossbeam.
+    "RUSTSEC-2026-0204",
+]
 
 [licenses]
 # List of explicitly allowed licenses
 # See https://spdx.org/licenses/ for list of possible licenses
 #
-# This project is GPL-3.0-or-later, so we only allow licenses that are:
-# 1. GPL-compatible (can be combined with GPL code)
-# 2. More permissive than GPL (allow relicensing under GPL)
-#
-# IMPORTANT: GPL-2.0-only is NOT compatible with GPL-3.0!
+# `pkmental` is licensed MIT OR Apache-2.0 (see Cargo.toml), matching `pkcore`.
+# We therefore allow permissive licenses, plus MPL-2.0 (file-level copyleft,
+# which imposes no conditions on a crate that merely depends on it).
 #
 # NOTE: To avoid warnings, only actively used licenses are listed below.
 # Uncomment additional licenses as you add dependencies that need them.
@@ -47,6 +59,12 @@ allow = [
     # Other common
     "Unicode-3.0",
     "Unicode-DFS-2016",
+
+    # File-level copyleft. Required by `colored 3.1.1`, reached via
+    # `pkcore -> cardpack -> colored`. MPL-2.0 obligations attach to the
+    # MPL-licensed files themselves, not to dependents, so this does not
+    # affect `pkmental`'s own MIT OR Apache-2.0 terms.
+    "MPL-2.0",
 
     # Uncomment to add GPL-family licenses if your project uses them:
     # "GPL-3.0-only",

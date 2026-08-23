@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn all_52_cards_round_trip() {
-        for &card in DECK_ARRAY.iter() {
+        for &card in &DECK_ARRAY {
             let point = encode_point(card);
             assert_eq!(decode_point(&point), Some(card));
         }

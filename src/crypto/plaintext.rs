@@ -194,8 +194,8 @@ mod tests {
     fn keygen_hands_out_sequential_seats() {
         let crypto = PlaintextCrypto::new();
         let mut rng = ark_std::test_rng();
-        let (s0, _, _) = crypto.keygen(&mut rng);
-        let (s1, _, _) = crypto.keygen(&mut rng);
+        let (s0, _, ()) = crypto.keygen(&mut rng);
+        let (s1, _, ()) = crypto.keygen(&mut rng);
         assert_eq!((s0, s1), (0, 1));
     }
 
@@ -203,11 +203,11 @@ mod tests {
     fn hole_card_needs_owner_token() {
         let crypto = PlaintextCrypto::new();
         let mut rng = ark_std::test_rng();
-        let (s0, p0, _) = crypto.keygen(&mut rng);
-        let (s1, p1, _) = crypto.keygen(&mut rng);
+        let (s0, p0, ()) = crypto.keygen(&mut rng);
+        let (s1, p1, ()) = crypto.keygen(&mut rng);
         let agg = crypto.aggregate(&[p0, p1]);
         let card = pkcore::deck::DECK_ARRAY[3];
-        let (masked, _) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
+        let (masked, ()) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
         assert_eq!(masked.padlocks.len(), 2);
 
         // Only the other seat's token: still locked.

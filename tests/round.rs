@@ -1,10 +1,10 @@
-//! End-to-end two-seat round over the **real** ElGamal backend: set up keys,
+//! End-to-end two-seat round over the **real** `ElGamal` backend: set up keys,
 //! mask and verifiably shuffle the deck, deal hole cards via staged unmask,
 //! reveal the board, and confirm the *l*-out-of-*l* threshold (one seat alone
 //! cannot read another's card).
 //!
 //! This is the spike's `two_seat_deal_and_reveal`, promoted from the mock to
-//! genuine threshold ElGamal with Schnorr / Chaum–Pedersen proofs and a sound
+//! genuine threshold `ElGamal` with Schnorr / Chaum–Pedersen proofs and a sound
 //! cut-and-choose verifiable shuffle.
 
 use pkcore::card::Card;
@@ -17,7 +17,7 @@ const N: usize = 2; // heads-up
 /// Build a fully masked, verifiably shuffled deck under the aggregate key.
 /// Every shuffle proof is checked, exactly as every peer would.
 fn masked_shuffled_deck(
-    crypto: &ElGamalCrypto,
+    crypto: ElGamalCrypto,
     agg: &<ElGamalCrypto as CardCrypto>::AggregateKey,
     rng: &mut impl rand::RngCore,
 ) -> Vec<MaskedCard> {
@@ -40,7 +40,7 @@ fn masked_shuffled_deck(
 /// Reveal the card at `slot` to `target`, returning the recovered plaintext.
 /// Every seat *except* the recipient publishes a token; the recipient finishes.
 fn reveal(
-    crypto: &ElGamalCrypto,
+    crypto: ElGamalCrypto,
     deck: &[MaskedCard],
     sks: &[<ElGamalCrypto as CardCrypto>::SecretKey],
     pks: &[<ElGamalCrypto as CardCrypto>::PublicKey],
@@ -95,7 +95,7 @@ fn two_seat_deal_and_reveal() {
     let agg = crypto.aggregate(&pks);
 
     // Steps 1–2: masked, verifiably shuffled deck.
-    let deck = masked_shuffled_deck(&crypto, &agg, &mut rng);
+    let deck = masked_shuffled_deck(crypto, &agg, &mut rng);
     assert_eq!(deck.len(), 52);
 
     // Slot layout (heads-up): alternate hole cards, then burn+board.
@@ -108,7 +108,7 @@ fn two_seat_deal_and_reveal() {
         .iter()
         .map(|&s| {
             reveal(
-                &crypto,
+                crypto,
                 &deck,
                 &sks,
                 &pks,
@@ -122,7 +122,7 @@ fn two_seat_deal_and_reveal() {
         .iter()
         .map(|&s| {
             reveal(
-                &crypto,
+                crypto,
                 &deck,
                 &sks,
                 &pks,
@@ -136,7 +136,7 @@ fn two_seat_deal_and_reveal() {
     // Steps 5–6: reveal the board (reveal-to-all).
     let community: Vec<Card> = board
         .iter()
-        .map(|&s| reveal(&crypto, &deck, &sks, &pks, s, RevealTarget::ToAll, &mut rng))
+        .map(|&s| reveal(crypto, &deck, &sks, &pks, s, RevealTarget::ToAll, &mut rng))
         .collect();
 
     // Each player learned exactly two distinct hole cards.

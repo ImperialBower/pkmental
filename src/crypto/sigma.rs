@@ -22,6 +22,8 @@ use ark_std::UniformRand;
 use rand::RngCore;
 use sha2::{Digest, Sha512};
 
+use crate::wire::{Wire, WireError};
+
 /// The fixed Pallas generator `G`.
 pub fn generator() -> Projective {
     Projective::generator()
@@ -172,6 +174,36 @@ pub fn fiat_shamir_bits(label: &[u8], points: &[Projective], rounds: usize) -> V
         counter += 1;
     }
     bits
+}
+
+impl Wire for SchnorrProof {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.r.write(out);
+        self.s.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            r: Projective::read(input)?,
+            s: Fr::read(input)?,
+        })
+    }
+}
+
+impl Wire for DleqProof {
+    fn write(&self, out: &mut Vec<u8>) {
+        self.r1.write(out);
+        self.r2.write(out);
+        self.s.write(out);
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        Ok(Self {
+            r1: Projective::read(input)?,
+            r2: Projective::read(input)?,
+            s: Fr::read(input)?,
+        })
+    }
 }
 
 #[cfg(test)]
