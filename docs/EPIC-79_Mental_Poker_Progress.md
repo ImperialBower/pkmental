@@ -13,10 +13,21 @@ only code commit in this repo; the working tree is clean.
 **Note:** EPIC-79's *consolidation note* (2026-08-14) and EPIC-79b (2026-08-18)
 post-date this code by two months. Neither EPIC's Status table has been
 reconciled against what is in this repo.
-**Update:** a follow-up remediation pass has since been done in the working
-tree; see [Follow-up: Option A remediation](#follow-up-option-a-remediation-uncommitted)
-at the end. Everything above this line remains the evaluation **as of
-`753b579`** and is deliberately left unedited.
+**Update (2026-08-23):** two follow-up passes have since been done — see
+[Follow-up: Option A remediation](#follow-up-option-a-remediation-uncommitted)
+(recommendations 1–2, landed as `c3b09aa`) and
+[Follow-up: recommendations 3–6](#follow-up-recommendations-36-2026-08-23)
+(the token-verification hole, context binding, key hygiene, doc debt; landed as
+`8736afd`) at the end. Everything above this line remains the evaluation **as of `753b579`** and
+is deliberately left unedited — including two claims the second pass proved
+stale:
+
+- Every statement below that EPIC-79b has **"nothing landed"** was true on
+  2026-08-18 and is false now. As of pkcore `8635a665` (2026-08-23), EPIC-79b
+  Phases 0–2, 4a–4c and 5a–5d are **Complete**. See
+  [EPIC-79b, reconciled](#epic-79b-reconciled) below.
+- The *Still open from the recommendations* list closing the first follow-up is
+  superseded: 3, 4, 5 and 6 are now done.
 
 ---
 
@@ -462,6 +473,11 @@ again as soon as pkcore's tree does.
 
 ### Still open from the recommendations
 
+*(Superseded — see [Follow-up: recommendations 3–6](#follow-up-recommendations-36-2026-08-23).
+Everything described in this section landed as `c3b09aa`; the "uncommitted" in
+this section's heading is true only of the moment it was written.)*
+
+
 Items 3–9 are untouched: the `unmask`-accepts-unverified-tokens hole (3),
 binding `table_id`/`hand_id`/slot into the envelope and transcripts (4), secret-key
 hygiene — `zeroize`, non-`Copy`/`Debug` `SecretKey`, `#![forbid(unsafe_code)]`
@@ -470,3 +486,281 @@ reconciling the EPIC Status tables (7), engine glue behind EPIC-79b (8), and
 Bayer–Groth (9). One item is newly available: `Wire` is implemented only for the
 `ElGamalCrypto` types, so `PlaintextCrypto` cannot yet ride the log — adding it
 would prove the seam generic over *both* backends.
+
+---
+
+## Follow-up: recommendations 3–6 (2026-08-23)
+
+**Date:** 2026-08-23.
+**State:** **landed** on `main` as `8736afd` ("close the reveal-token hole and
+bind every proof to its hand"), on top of `c3b09aa` — the first follow-up's work,
+which had itself landed by then. Unlike that pass, this one is committed. No
+Status row in the frozen evaluation above was flipped; this section is the
+reconciliation instead.
+**Verified against:** `pkcore` at its committed HEAD `8635a665`, exported
+read-only with `git archive` — the sibling working tree is again mid-refactor
+and does not compile. See *Blocker, again* below.
+
+This pass took recommendations **3, 4, 5 and 6** and did them, plus one item the
+recommendation list did not name: key-share proofs are bound too (see 4c).
+
+### 3. `unmask` can no longer be handed an unverified token
+
+The evaluation named two ways to close this — fold the check into `unmask`, or
+introduce a newtype only `verify_reveal_token` can mint. The **newtype** was
+taken, because it moves the failure from runtime to compile time.
+
+| Piece | Where | What it does |
+|---|---|---|
+| `type VerifiedToken` | `src/crypto/mod.rs:70` | New associated type on `CardCrypto`. |
+| `ElGamalCrypto::VerifiedToken` | `src/crypto/elgamal.rs:122` | Wraps `d` in a **private** field. No public constructor. |
+| `verify_reveal_token` | `src/crypto/mod.rs:188`, `src/crypto/elgamal.rs:312` | Return type `()` → `Result<Self::VerifiedToken, MpError>`. This is the only mint site. |
+| `unmask` | `src/crypto/mod.rs:200`, `src/crypto/elgamal.rs:326` | Takes `&[Self::VerifiedToken]`, not `&[Self::RevealToken]`. |
+
+Two consequences worth stating:
+
+- **Attribution comes free.** A caller verifies one token against one named `pk`
+  and one named seat, so a failure identifies the seat that submitted it. The
+  evaluation asked for an error that names the cheating seat; the type shape
+  makes a dedicated error variant unnecessary.
+- **`VerifiedToken` deliberately has no `Wire` impl** (`src/crypto/elgamal.rs:119-121`).
+  A verified token is a *local conclusion*. If a peer could serialize one and
+  send it, the guarantee would evaporate. Peers send `RevealToken`; each node
+  mints its own receipt. **This half is not test-enforced** — stable Rust has no
+  negative trait bounds, so "`VerifiedToken` is not `Wire`" cannot be asserted.
+  `the_reveal_token_is_the_type_that_travels` pins only the positive half and
+  carries the contract as a comment; the rest is review discipline.
+
+`PlaintextCrypto` gets the same discipline — `PlainVerifiedToken`, private field
+— so a test written against the mock ports to the real backend unchanged. The
+mock also stopped handing out sequential seats from interior mutability: the
+caller now names the seat on `keygen`, which is both simpler and faithful.
+
+### 4. Context binding: every proof is nailed to its hand
+
+The evaluation's finding was that transcripts bound only the algebraic
+statement, so *"cross-hand / cross-slot replay of a token is not ruled out at the
+proof layer."* That is now ruled out.
+
+**New: `src/binding.rs` (197 lines).** Two types and one byte format:
+
+```text
+ctx = version ‖ len(domain) ‖ domain ‖ table_id ‖ hand_id ‖ <local fields>
+```
+
+| Type | Where | Carries |
+|---|---|---|
+| `Binding` | `src/binding.rs:49` | `(table_id, hand_id)` — one per hand. |
+| `RevealCtx` | `src/binding.rs:121` | `(bind, slot, seat)` — exactly what one reveal token is for. |
+| `PROTOCOL_VERSION` | `src/binding.rs:27` | First byte of every context, so a v1 proof can never verify as v2. |
+
+Three details that are load-bearing rather than decorative:
+
+- **The domain is length-prefixed** (`src/binding.rs:73-81`). Without it, domain
+  `"ab"` at table 0 and domain `"a"` at a crafted table id can hash to the same
+  bytes. Pinned by `the_length_prefix_stops_domain_confusion`.
+- **Context is absorbed before any curve point** (`src/crypto/sigma.rs:46-49`,
+  `:158-159`, `:174-183`), so it cannot be forged into the statement.
+- **Every integer is fixed-width little-endian.** This is why
+  `EventPayload::Reveal.slot` moved `usize` → `u32` (`src/event.rs:81`): a
+  `usize` in a transcript is a 32-bit/64-bit divergence waiting to happen.
+
+#### 4a. What each proof now binds
+
+| Proof | Bound to | Signature |
+|---|---|---|
+| Schnorr key share | `(version, table, hand, seat)` | `keygen(&self, bind, seat, rng)` — `src/crypto/mod.rs:82` |
+| Cut-and-choose shuffle | `(version, table, hand, round)` | `shuffle(&self, agg, deck, bind, round, rng)` — `src/crypto/mod.rs:142` |
+| Chaum–Pedersen reveal token | `(version, table, hand, slot, seat)` | `reveal_token(&self, sk, pk, c, ctx, rng)` — `src/crypto/mod.rs:169` |
+| Mask / remask DLEQ | fixed domain `pkmental/v1/mask` | unchanged signature — see 4d |
+
+#### 4b. The envelope
+
+`SignedEvent` gained `version`, `table_id` and `hand_id`
+(`src/event.rs:100-104`), all inside `signing_digest` (`:120`). `verify` now
+takes the binding the caller expects (`src/event.rs:205`) and returns `false` if
+the version is unknown **or** the event belongs to another hand — before it even
+checks the signature. A genuine event from last hand is therefore rejected on
+replay, which `an_event_from_a_previous_hand_is_rejected_on_replay`
+(`tests/coordinator.rs`) asserts against a real log.
+
+#### 4c. Key shares are bound too — beyond the recommendation
+
+Recommendation 4 named the envelope, the reveal transcript and the shuffle
+transcript. It did not name the Schnorr key-share proof, which had the same
+hole: a share published at table 1 was arithmetically valid at table 2. It is
+now bound to `(table, hand, seat)`. This was an explicit scope addition, not an
+oversight in either direction.
+
+#### 4d. What is *not* bound, on purpose
+
+Mask/remask DLEQ proofs carry a fixed domain rather than a `Binding`. A mask
+proof already binds its own input and output ciphertexts, and those are
+hand-specific — so `mask`, `remask` and `verify_mask` keep their signatures and
+the churn stays where it buys something.
+
+#### 4e. Wire-format effect
+
+The [Measured wire sizes](#measured-wire-sizes) table above holds, with one
+correction: `Reveal` is **4 bytes smaller**, because `slot` now encodes as `u32`
+(`src/wire.rs:128-141`) rather than `usize`-as-`u64` (`:143-152`). No other
+payload changed. `SignedEvent` has no `Wire` impl, so the three new envelope
+fields cost nothing on the wire — they exist inside the signed digest.
+
+### 5. Secret-key hygiene
+
+`SecretKey` (`src/crypto/elgamal.rs:55`) lost `Copy`, `Clone`, `Debug` and
+`PartialEq`. Nothing needed them, which is the point: a secret that copies
+itself on every use is a secret you cannot count, let alone wipe.
+
+| Change | Where |
+|---|---|
+| Redacting `Debug` — prints `SecretKey(<redacted>)` | `src/crypto/elgamal.rs:57-61` |
+| `Zeroize` + `Drop` that overwrites the scalar | `src/crypto/elgamal.rs:63-73` |
+| `#![forbid(unsafe_code)]` | `src/lib.rs:1` |
+
+`zeroize` (`Cargo.toml:34`) was **already in `Cargo.lock`** via `ed25519-dalek`
+and `ark-ff`, so this adds no new supply-chain surface. `cargo deny` is
+unaffected.
+
+Both properties are asserted, not assumed:
+`secret_key_debug_never_prints_the_scalar` and
+`zeroizing_a_secret_key_clears_the_scalar`.
+
+### 6. Doc debt
+
+Doc tests **7 → 21**. Every public function reachable from outside the crate now
+carries a `# Examples` block: `SignedEvent::{create, verify, chain_hash}`,
+`InProcCoordinator::{new, subscribe, len, is_empty}`, `ElGamalCrypto::new`,
+`PlaintextCrypto::new`, plus the new `Binding` and `RevealCtx` constructors.
+
+The remaining `pub fn`s without examples are in `src/crypto/sigma.rs` and
+`src/crypto/shuffle.rs`, which are `pub` inside **private** modules
+(`src/crypto/mod.rs:15-18`) — effectively crate-private, unreachable from a doc
+test, and deliberately left.
+
+The lint half of recommendation 6 was already closed by `c3b09aa`;
+`cargo clippy --all-targets` was clean before this pass and is clean after.
+
+### The one design change clippy forced
+
+`reveal_token` reached 8 arguments and tripped `too_many_arguments`. The fix was
+`RevealCtx` (`src/binding.rs:121`), not an `#[allow]`: `(bind, slot, seat)`
+always travel together, so they were already one concept wearing three hats. The
+signature reads better for it, and `reveal_token` / `verify_reveal_token` are now
+symmetric.
+
+### New test file
+
+**`tests/binding.rs` (13 tests)** — the cross-context replay suite EPIC-79a
+Phase 4 asks for. Each test replays a proof into a context differing in
+**exactly one** field, holding every other input byte-identical, so the only
+thing that can make it fail is the binding:
+
+| Test | Moves |
+|---|---|
+| `key_share_proof_bound_to_a_hand_fails_in_another_hand` | hand |
+| `key_share_proof_bound_to_a_seat_fails_at_another_seat` | seat |
+| `reveal_token_bound_to_a_hand_fails_in_another_hand` | hand |
+| `reveal_token_bound_to_a_table_fails_at_another_table` | table |
+| `reveal_token_bound_to_a_slot_fails_at_another_slot` | slot |
+| `reveal_token_bound_to_a_seat_fails_at_another_seat` | seat |
+| `shuffle_proof_bound_to_a_round_fails_in_another_round` | round |
+| `shuffle_proof_bound_to_a_hand_fails_in_another_hand` | hand |
+| `signed_event_bound_to_a_hand_fails_verification_in_another_hand` | hand |
+| `signed_event_bound_to_a_table_fails_verification_at_another_table` | table |
+| `a_forged_token_never_becomes_a_verified_token` | — |
+| `correctly_bound_tokens_still_open_the_card` | — (positive control) |
+| `correctly_bound_shuffle_still_verifies` | — (positive control) |
+
+The seat and slot tests verify against the token's **own** public key, so they
+would still pass if the binding were removed and only the key mismatched — which
+is precisely why they are written that way. This is the Gold Standard applied:
+strip the binding from any transcript and a previously-green test goes red.
+
+One expectation was corrected during the run rather than the code: a
+context-mismatched shuffle returns `BadProof("shuffle linkage")`, not a
+dedicated round error. That is the cut-and-choose design showing through — a
+wrong context flips the challenge bits, so the verifier opens a *different*
+round than the prover answered (`src/crypto/shuffle.rs:217-238`).
+
+### Verification of this pass
+
+Every command run against `pkcore` HEAD `8635a665`.
+
+| Check | Result |
+|---|---|
+| `cargo test --release` | ✅ **91 passed, 0 failed** (50 lib / 13 binding / 3 composition / 3 coordinator / 1 round / 21 doc) |
+| `cargo clippy --all-targets --all-features -- -Dclippy::all -Dclippy::pedantic` | ✅ clean |
+| `cargo fmt --all -- --check` | ✅ clean |
+| `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items` | ✅ clean |
+| `cargo build --target wasm32-unknown-unknown` | ✅ still builds |
+| `cargo deny check` | ⚠️ **not re-run.** `zeroize` was already in the lock file, so the dependency graph did not gain a crate; the first follow-up's exit-0 result should hold, but this is inference, not observation. |
+| GitHub Actions end-to-end | ⚠️ not executed — unchanged from the first follow-up. |
+
+Test count across the two follow-ups: **29 → 45 → 91**.
+
+### Blocker, again
+
+`../pkcore` **still does not compile**, for a different reason than in August's
+first pass: its working tree now carries uncommitted **EPIC-79b Phase 3** work —
+`src/casino/table.rs`, `src/casino/table/actions.rs`,
+`src/casino/table/transition.rs`, `src/seal/mod.rs`, `src/seal/sealed_deck.rs`
+modified, `src/seal/null.rs` untracked — with `TableOf<S>` mid-rename and
+`SealedDeck<S>` missing `Clone`/`Debug`. The file list grew *during* this
+session, so it is live work in another repo and was left untouched.
+
+pkcore **HEAD compiles cleanly**, so verification ran against a read-only
+`git archive` export of `8635a665`. `Cargo.toml:15` still points at
+`../pkcore`; `pkmental` will build in place again as soon as pkcore's tree does.
+
+### EPIC-79b, reconciled
+
+The frozen evaluation says EPIC-79b has *"nothing landed"* (as of pkcore
+`9afddb83` / 2026-08-18) and names it the blocker for engine glue. Both halves
+need correcting.
+
+`EPIC-79b_Sealed_Deck.md` is itself uncommitted-modified in pkcore's tree right
+now, so it is cited here by **section heading rather than line number** — line
+numbers in that file are moving.
+
+| EPIC-79b component | Evaluation said | Actual, pkcore `8635a665` (2026-08-23) |
+|---|---|---|
+| `CardSeal` trait, `SlotId`, `SealedCard<S>`, `SealedDeck<S>`, `PlaintextSeal`, `PKError` variants | ❌ nothing landed | ✅ **Complete** (Phases 0–2) |
+| `TableAction::SealedDealt` / `Revealed` ledger | ❌ | ✅ **Complete** (4a–4b) |
+| `HandHistory::revealed_hole_cards` seam | ❌ | ✅ **Complete** (4c) |
+| `pkmental` implementation handoff table | Planned | ✅ **Complete** (5a) — a written `CardSeal` ↔ `CardCrypto` mapping against this crate's real source |
+| `Table` sealed dealing path (Phase 3) | ❌ | 🟡 **Gate opened 2026-08-23** (Option A′: the deck is always `SealedDeck<S>`, `NullSeal` for the no-secrecy case). Items 3c–3j approved; **in progress, uncommitted** — see *Blocker, again*. |
+| Byte-identical sealed replay (4d) | ❌ | 🔒 still gated with Phase 3 |
+
+Two things follow for `pkmental`:
+
+1. **Recommendation 8 is closer than the evaluation thought.** EPIC-79b's work
+   item 5a already specifies the mapping (§*"Implementing `CardSeal` in
+   `pkmental`"*) — `Sealed = MaskedCard`,
+   `Token = Vec<RevealToken>` (the token is *plural*, l-out-of-l),
+   `Error = MpError`, `seal = encode` then `mask`, `unseal` = fold every token
+   then `decode`. `pkmental` implements `CardSeal for ElGamalCrypto` against
+   that, and does **not** fork a sealed deck here. It remains blocked only on
+   Phase 3 landing.
+2. **`CardSeal::unseal` and this pass's `VerifiedToken` disagree in shape.**
+   EPIC-79b's `unseal(&self, sealed, token)` takes tokens directly; `pkmental`
+   now requires each one to pass through `verify_reveal_token` first. The
+   `CardSeal` impl must therefore verify *inside* `unseal` — pkcore hands over a
+   `Vec<RevealToken>` and cannot mint a `VerifiedToken`. That is the correct
+   division (EPIC-79b §*"The two things pkcore deliberately cannot check"*
+   already says payload distinctness and token checking are `pkmental`'s job), but it is a real interface detail that
+   neither document records yet.
+
+### Still open
+
+| # | Item | State |
+|---|---|---|
+| 1–2 | CI, `Wire`, composition test | ✅ done, `c3b09aa` |
+| 3–6 | Token verification, context binding, key hygiene, doc debt | ✅ done, `8736afd` |
+| 7 | Reconcile the EPIC Status tables | 🟡 **half done.** This section reconciles the `pkmental` side. The `pkcore` side — flipping EPIC-79's Phase 3–5 rows to Complete, recording the three de-facto gate decisions (arkworks-raw, Pallas, cut-and-choose), and EPIC-79a's corrigendum — is **not** done: pkcore's tree is mid-refactor by another session and editing its docs now would collide. |
+| 8 | Engine glue (`CardSeal for ElGamalCrypto`) | ⛔ blocked on EPIC-79b Phase 3 landing; the mapping is already written (EPIC-79b §*"Implementing `CardSeal` in `pkmental`"*). |
+| 9 | Bayer–Groth | ⛔ unchanged. 220 KB per shuffle is still the strongest argument for it. |
+| — | `Wire for PlaintextCrypto` types | ⛔ unchanged — the mock still cannot ride the log, so the seam is unproven generic over *both* backends. |
+| — | Generic round-test harness over both backends | ⛔ unchanged (EPIC-79a Phase 1). |
+| — | Showdown test (publishing the withheld token later) | ⛔ unchanged. |

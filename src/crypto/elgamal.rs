@@ -497,10 +497,13 @@ mod tests {
     }
 
     #[test]
-    fn a_verified_token_never_leaves_the_crate_as_wire_bytes() {
-        // Compile-time contract, asserted here so it is not silently reverted:
-        // `RevealToken` travels, `VerifiedToken` does not. If someone adds
-        // `impl Wire for VerifiedToken`, this test's comment is the warning.
+    fn the_reveal_token_is_the_type_that_travels() {
+        // `RevealToken` must stay serializable: it is what peers publish.
+        //
+        // The other half of the contract — that `VerifiedToken` is NOT `Wire`,
+        // because a receipt you can receive is not a receipt — cannot be
+        // asserted on stable Rust (there are no negative trait bounds). It is
+        // enforced by review and by the doc comment on `VerifiedToken`.
         fn assert_wire<T: Wire>() {}
         assert_wire::<RevealToken>();
     }
