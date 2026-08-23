@@ -113,10 +113,15 @@ fn transcript_points(
     pts
 }
 
-/// Shuffle `deck` under `agg` and prove it.
+/// Shuffle `deck` under `agg` and prove it, bound to `ctx`.
+///
+/// `ctx` is the caller's context (see [`Binding`](crate::Binding)): the table,
+/// the hand and the position of this shuffle in the shuffle order. It is hashed
+/// into the challenge bits, so the proof is worthless anywhere else.
 pub fn prove(
     agg: &AggregateKey,
     deck: &[MaskedCard],
+    ctx: &[u8],
     rng: &mut impl RngCore,
 ) -> (Vec<MaskedCard>, ShuffleProof) {
     let n = deck.len();
@@ -141,6 +146,7 @@ pub fn prove(
     // Fiat–Shamir: bits bound to input, output, and every intermediate.
     let bits = fiat_shamir_bits(
         b"pkmental/shuffle",
+        ctx,
         &transcript_points(deck, &output, &intermediates),
         ROUNDS,
     );
@@ -175,15 +181,18 @@ pub fn prove(
     )
 }
 
-/// Verify a shuffle proof.
+/// Verify a shuffle proof under `ctx`.
 ///
 /// # Errors
 /// Returns [`MpError::DeckLength`] if decks disagree in length, or
-/// [`MpError::BadProof`] if any round's revealed linkage is wrong.
+/// [`MpError::BadProof`] if any round's revealed linkage is wrong — which is
+/// also what a proof replayed from another hand or another round looks like,
+/// because the wrong `ctx` produces different challenge bits.
 pub fn verify(
     agg: &AggregateKey,
     input: &[MaskedCard],
     output: &[MaskedCard],
+    ctx: &[u8],
     proof: &ShuffleProof,
 ) -> Result<(), MpError> {
     let n = input.len();
@@ -207,6 +216,7 @@ pub fn verify(
 
     let bits = fiat_shamir_bits(
         b"pkmental/shuffle",
+        ctx,
         &transcript_points(input, output, &proof.intermediates),
         ROUNDS,
     );
@@ -261,13 +271,17 @@ impl Wire for ShuffleProof {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binding::Binding;
     use crate::crypto::CardCrypto;
+
+    const CTX: &[u8] = b"table 7 / hand 1 / round 0";
 
     fn agg_and_deck() -> (ElGamalCrypto, AggregateKey, Vec<MaskedCard>) {
         let mut rng = ark_std::test_rng();
         let crypto = ElGamalCrypto::new();
-        let (_, pk0, _) = crypto.keygen(&mut rng);
-        let (_, pk1, _) = crypto.keygen(&mut rng);
+        let bind = Binding::new(7, 1);
+        let (_, pk0, _) = crypto.keygen(&bind, 0, &mut rng);
+        let (_, pk1, _) = crypto.keygen(&bind, 1, &mut rng);
         let agg = crypto.aggregate(&[pk0, pk1]);
         let deck: Vec<MaskedCard> = pkcore::deck::DECK_ARRAY
             .iter()
@@ -280,27 +294,36 @@ mod tests {
     fn honest_shuffle_verifies() {
         let mut rng = ark_std::test_rng();
         let (_, agg, deck) = agg_and_deck();
-        let (out, proof) = prove(&agg, &deck, &mut rng);
+        let (out, proof) = prove(&agg, &deck, CTX, &mut rng);
         assert_eq!(out.len(), 52);
-        assert!(verify(&agg, &deck, &out, &proof).is_ok());
+        assert!(verify(&agg, &deck, &out, CTX, &proof).is_ok());
     }
 
     #[test]
     fn tampered_output_is_rejected() {
         let mut rng = ark_std::test_rng();
         let (_, agg, deck) = agg_and_deck();
-        let (mut out, proof) = prove(&agg, &deck, &mut rng);
+        let (mut out, proof) = prove(&agg, &deck, CTX, &mut rng);
         // Swap two output cards: still 52 cards, but no longer matches the proof.
         out.swap(0, 1);
-        assert!(verify(&agg, &deck, &out, &proof).is_err());
+        assert!(verify(&agg, &deck, &out, CTX, &proof).is_err());
     }
 
     #[test]
     fn duplicated_card_is_rejected() {
         let mut rng = ark_std::test_rng();
         let (_, agg, deck) = agg_and_deck();
-        let (mut out, proof) = prove(&agg, &deck, &mut rng);
+        let (mut out, proof) = prove(&agg, &deck, CTX, &mut rng);
         out[5] = out[6]; // inject a duplicate
-        assert!(verify(&agg, &deck, &out, &proof).is_err());
+        assert!(verify(&agg, &deck, &out, CTX, &proof).is_err());
+    }
+
+    #[test]
+    fn a_proof_from_another_context_is_rejected() {
+        let mut rng = ark_std::test_rng();
+        let (_, agg, deck) = agg_and_deck();
+        let (out, proof) = prove(&agg, &deck, CTX, &mut rng);
+        // Identical decks, identical proof — only the context moves.
+        assert!(verify(&agg, &deck, &out, b"table 7 / hand 2 / round 0", &proof).is_err());
     }
 }

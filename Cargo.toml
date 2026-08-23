@@ -29,6 +29,10 @@ sha2 = "0.10"
 rand = "0.8"
 thiserror = "2"
 
+# Wipe secret key shares from memory on drop. Already in the tree via
+# ed25519-dalek, so this adds no new supply-chain surface.
+zeroize = "1"
+
 [dev-dependencies]
 rand = "0.8"
 ark-std = "0.6"

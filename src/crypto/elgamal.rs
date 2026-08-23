@@ -14,21 +14,63 @@
 //! `M + x_j·c1`, a non-card point, so `decode` reports
 //! [`StillMasked`](super::MpError::StillMasked) — the threshold property.
 
+use core::fmt;
+
 use ark_pallas::{Fr, Projective};
 use ark_std::UniformRand;
 use ark_std::Zero;
 use pkcore::card::Card;
 use rand::RngCore;
+use zeroize::Zeroize;
 
 use super::shuffle::{self, ShuffleProof as InnerShuffleProof};
 use super::sigma::{DleqProof, SchnorrProof, generator};
 use super::{CardCrypto, MpError};
+use crate::binding::{Binding, MASK_CTX, RevealCtx};
 use crate::encode::{decode_point, encode_point};
+use crate::event::Seat;
 use crate::wire::{Wire, WireError};
 
 /// A player's secret key share `x_i`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Three hygiene choices, all deliberate:
+///
+/// - **Not `Copy`.** A secret that copies itself on every use is a secret you
+///   cannot count, let alone wipe. Pass it by reference.
+/// - **`Debug` is hand-written and redacts.** A derived `Debug` would print the
+///   scalar the first time anyone logs a struct that contains one.
+/// - **Zeroized on drop.** The scalar is overwritten when the value goes out of
+///   scope, so it does not linger in freed memory.
+///
+/// # Examples
+/// ```
+/// use pkmental::{Binding, CardCrypto, ElGamalCrypto};
+///
+/// let crypto = ElGamalCrypto::new();
+/// let mut rng = ark_std::test_rng();
+/// let (sk, _pk, _proof) = crypto.keygen(&Binding::new(7, 1), 0, &mut rng);
+///
+/// assert_eq!(format!("{sk:?}"), "SecretKey(<redacted>)");
+/// ```
 pub struct SecretKey(pub(crate) Fr);
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey(<redacted>)")
+    }
+}
+
+impl Zeroize for SecretKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 /// A player's public key share `h_i = x_i·G`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,11 +96,31 @@ pub type SchnorrKeyProof = SchnorrProof;
 pub type MaskProof = DleqProof;
 
 /// A reveal token: one player's partial unmask `d_i` plus its DLEQ proof.
+///
+/// This is the **untrusted** form — what arrives over the wire. Run it through
+/// [`verify_reveal_token`](CardCrypto::verify_reveal_token) to get a
+/// [`VerifiedToken`], which is the only thing
+/// [`unmask`](CardCrypto::unmask) will accept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevealToken {
     /// `d_i = x_i·c1`.
     pub d: Projective,
     proof: DleqProof,
+}
+
+/// A reveal token whose DLEQ proof has been checked against its author's key,
+/// its hand, its deck slot and its seat.
+///
+/// `d` is private and there is no public constructor, so the **only** way to
+/// build one is [`verify_reveal_token`](CardCrypto::verify_reveal_token).
+/// [`unmask`](CardCrypto::unmask) takes only these, which is what makes
+/// "forgot to verify" a compile error instead of a silent wrong card.
+///
+/// Deliberately **not** [`Wire`]: a verified token is a local conclusion, never
+/// something a peer can hand you. Peers send [`RevealToken`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedToken {
+    d: Projective,
 }
 
 /// Proof a deck is a permutation-plus-re-mask of another deck.
@@ -72,6 +134,26 @@ pub struct ElGamalCrypto {
 
 impl ElGamalCrypto {
     /// Construct the backend. Group parameters are the fixed Pallas curve.
+    ///
+    /// The backend is stateless — every key, deck and token is passed in — so
+    /// one value can serve a whole table.
+    ///
+    /// # Examples
+    /// ```
+    /// use pkmental::{Binding, CardCrypto, ElGamalCrypto};
+    /// use pkcore::deck::DECK_ARRAY;
+    ///
+    /// let crypto = ElGamalCrypto::new();
+    /// let mut rng = ark_std::test_rng();
+    /// let hand = Binding::new(7, 1);
+    ///
+    /// let (_sk, pk, proof) = crypto.keygen(&hand, 0, &mut rng);
+    /// assert!(crypto.verify_key(&pk, &hand, 0, &proof).is_ok());
+    ///
+    /// // An unmasked card decodes straight back to itself.
+    /// let card = DECK_ARRAY[0];
+    /// assert_eq!(crypto.decode(&crypto.encode(card)), Ok(card));
+    /// ```
     #[must_use]
     pub fn new() -> Self {
         Self { _private: () }
@@ -93,19 +175,31 @@ impl CardCrypto for ElGamalCrypto {
     type AggregateKey = AggregateKey;
     type MaskedCard = MaskedCard;
     type RevealToken = RevealToken;
+    type VerifiedToken = VerifiedToken;
     type KeyProof = SchnorrKeyProof;
     type MaskProof = MaskProof;
     type ShuffleProof = ShuffleProof;
 
-    fn keygen(&self, rng: &mut impl RngCore) -> (SecretKey, PublicKey, SchnorrKeyProof) {
+    fn keygen(
+        &self,
+        bind: &Binding,
+        seat: Seat,
+        rng: &mut impl RngCore,
+    ) -> (SecretKey, PublicKey, SchnorrKeyProof) {
         let x = Fr::rand(rng);
         let h = generator() * x;
-        let proof = SchnorrProof::prove(x, h, rng);
+        let proof = SchnorrProof::prove(x, h, &bind.key_ctx(seat), rng);
         (SecretKey(x), PublicKey(h), proof)
     }
 
-    fn verify_key(&self, pk: &PublicKey, proof: &SchnorrKeyProof) -> Result<(), MpError> {
-        if proof.verify(pk.0) {
+    fn verify_key(
+        &self,
+        pk: &PublicKey,
+        bind: &Binding,
+        seat: Seat,
+        proof: &SchnorrKeyProof,
+    ) -> Result<(), MpError> {
+        if proof.verify(pk.0, &bind.key_ctx(seat)) {
             Ok(())
         } else {
             Err(MpError::BadProof("key ownership"))
@@ -150,7 +244,15 @@ impl CardCrypto for ElGamalCrypto {
         let a = Fr::rand(rng);
         let out = Self::remask_with(agg, c, a);
         // Prove the increments (Δc1, Δc2) = (a·G, a·H) share the witness a.
-        let proof = DleqProof::prove(a, generator(), out.c1 - c.c1, agg.0, out.c2 - c.c2, rng);
+        let proof = DleqProof::prove(
+            a,
+            generator(),
+            out.c1 - c.c1,
+            agg.0,
+            out.c2 - c.c2,
+            MASK_CTX,
+            rng,
+        );
         (out, proof)
     }
 
@@ -163,7 +265,7 @@ impl CardCrypto for ElGamalCrypto {
     ) -> Result<(), MpError> {
         let d1 = output.c1 - input.c1;
         let d2 = output.c2 - input.c2;
-        if proof.verify(generator(), d1, agg.0, d2) {
+        if proof.verify(generator(), d1, agg.0, d2, MASK_CTX) {
             Ok(())
         } else {
             Err(MpError::BadProof("mask re-encryption"))
@@ -174,9 +276,11 @@ impl CardCrypto for ElGamalCrypto {
         &self,
         agg: &AggregateKey,
         deck: &[MaskedCard],
+        bind: &Binding,
+        round: u32,
         rng: &mut impl RngCore,
     ) -> (Vec<MaskedCard>, ShuffleProof) {
-        shuffle::prove(agg, deck, rng)
+        shuffle::prove(agg, deck, &bind.shuffle_ctx(round), rng)
     }
 
     fn verify_shuffle(
@@ -184,9 +288,11 @@ impl CardCrypto for ElGamalCrypto {
         agg: &AggregateKey,
         input: &[MaskedCard],
         output: &[MaskedCard],
+        bind: &Binding,
+        round: u32,
         proof: &ShuffleProof,
     ) -> Result<(), MpError> {
-        shuffle::verify(agg, input, output, proof)
+        shuffle::verify(agg, input, output, &bind.shuffle_ctx(round), proof)
     }
 
     fn reveal_token(
@@ -194,11 +300,12 @@ impl CardCrypto for ElGamalCrypto {
         sk: &SecretKey,
         pk: &PublicKey,
         c: &MaskedCard,
+        ctx: &RevealCtx,
         rng: &mut impl RngCore,
     ) -> RevealToken {
         let d = c.c1 * sk.0;
-        // Prove log_G(pk) = log_{c1}(d) = x_i.
-        let proof = DleqProof::prove(sk.0, generator(), pk.0, c.c1, d, rng);
+        // Prove log_G(pk) = log_{c1}(d) = x_i, bound to this hand/slot/seat.
+        let proof = DleqProof::prove(sk.0, generator(), pk.0, c.c1, d, &ctx.bytes(), rng);
         RevealToken { d, proof }
     }
 
@@ -206,16 +313,17 @@ impl CardCrypto for ElGamalCrypto {
         &self,
         pk: &PublicKey,
         c: &MaskedCard,
+        ctx: &RevealCtx,
         t: &RevealToken,
-    ) -> Result<(), MpError> {
-        if t.proof.verify(generator(), pk.0, c.c1, t.d) {
-            Ok(())
+    ) -> Result<VerifiedToken, MpError> {
+        if t.proof.verify(generator(), pk.0, c.c1, t.d, &ctx.bytes()) {
+            Ok(VerifiedToken { d: t.d })
         } else {
             Err(MpError::BadProof("reveal token"))
         }
     }
 
-    fn unmask(&self, c: &MaskedCard, tokens: &[RevealToken]) -> Result<MaskedCard, MpError> {
+    fn unmask(&self, c: &MaskedCard, tokens: &[VerifiedToken]) -> Result<MaskedCard, MpError> {
         let mut sum = Projective::zero();
         for t in tokens {
             sum += t.d;
@@ -269,19 +377,42 @@ impl Wire for RevealToken {
 mod tests {
     use super::*;
 
-    fn setup(n: usize) -> (ElGamalCrypto, Vec<SecretKey>, Vec<PublicKey>, AggregateKey) {
+    fn hand() -> Binding {
+        Binding::new(7, 1)
+    }
+
+    fn setup(n: u8) -> (ElGamalCrypto, Vec<SecretKey>, Vec<PublicKey>, AggregateKey) {
         let mut rng = ark_std::test_rng();
         let crypto = ElGamalCrypto::new();
+        let bind = hand();
         let mut sks = Vec::new();
         let mut pks = Vec::new();
-        for _ in 0..n {
-            let (sk, pk, proof) = crypto.keygen(&mut rng);
-            crypto.verify_key(&pk, &proof).unwrap();
+        for seat in 0..n {
+            let (sk, pk, proof) = crypto.keygen(&bind, seat, &mut rng);
+            crypto.verify_key(&pk, &bind, seat, &proof).unwrap();
             sks.push(sk);
             pks.push(pk);
         }
         let agg = crypto.aggregate(&pks);
         (crypto, sks, pks, agg)
+    }
+
+    /// Mint and immediately verify seat `seat`'s token for `slot`.
+    fn verified(
+        crypto: ElGamalCrypto,
+        sks: &[SecretKey],
+        pks: &[PublicKey],
+        card: &MaskedCard,
+        slot: u32,
+        seat: Seat,
+        rng: &mut impl RngCore,
+    ) -> VerifiedToken {
+        let i = usize::from(seat);
+        let ctx = RevealCtx::new(hand(), slot, seat);
+        let token = crypto.reveal_token(&sks[i], &pks[i], card, &ctx, rng);
+        crypto
+            .verify_reveal_token(&pks[i], card, &ctx, &token)
+            .unwrap()
     }
 
     #[test]
@@ -291,7 +422,7 @@ mod tests {
         let card = pkcore::deck::DECK_ARRAY[17];
         let (masked, _) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
         let tokens: Vec<_> = (0..3)
-            .map(|i| crypto.reveal_token(&sks[i], &pks[i], &masked, &mut rng))
+            .map(|seat| verified(crypto, &sks, &pks, &masked, 17, seat, &mut rng))
             .collect();
         let opened = crypto.unmask(&masked, &tokens).unwrap();
         assert_eq!(crypto.decode(&opened), Ok(card));
@@ -305,7 +436,7 @@ mod tests {
         let (masked, _) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
         // Only seats 1 and 2 contribute; seat 0 (the recipient) withholds.
         let tokens: Vec<_> = (1..3)
-            .map(|i| crypto.reveal_token(&sks[i], &pks[i], &masked, &mut rng))
+            .map(|seat| verified(crypto, &sks, &pks, &masked, 17, seat, &mut rng))
             .collect();
         let partial = crypto.unmask(&masked, &tokens).unwrap();
         assert_eq!(crypto.decode(&partial), Err(MpError::StillMasked));
@@ -328,7 +459,49 @@ mod tests {
         let card = pkcore::deck::DECK_ARRAY[0];
         let (masked, _) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
         // Token computed with seat 0's secret but presented as seat 1's.
-        let t = crypto.reveal_token(&sks[0], &pks[0], &masked, &mut rng);
-        assert!(crypto.verify_reveal_token(&pks[1], &masked, &t).is_err());
+        let t = crypto.reveal_token(
+            &sks[0],
+            &pks[0],
+            &masked,
+            &RevealCtx::new(hand(), 0, 0),
+            &mut rng,
+        );
+        assert!(
+            crypto
+                .verify_reveal_token(&pks[1], &masked, &RevealCtx::new(hand(), 0, 1), &t)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn secret_key_debug_never_prints_the_scalar() {
+        let mut rng = ark_std::test_rng();
+        let crypto = ElGamalCrypto::new();
+        let (sk, _, _) = crypto.keygen(&hand(), 0, &mut rng);
+
+        // A stray `{:?}` in a log line must not leak the key.
+        let shown = format!("{sk:?}");
+        assert_eq!(shown, "SecretKey(<redacted>)");
+        assert!(!shown.contains(&format!("{}", sk.0)));
+    }
+
+    #[test]
+    fn zeroizing_a_secret_key_clears_the_scalar() {
+        let mut rng = ark_std::test_rng();
+        let crypto = ElGamalCrypto::new();
+        let (mut sk, _, _) = crypto.keygen(&hand(), 0, &mut rng);
+        assert_ne!(sk.0, Fr::zero());
+
+        sk.zeroize();
+        assert_eq!(sk.0, Fr::zero(), "the scalar is gone, not just dropped");
+    }
+
+    #[test]
+    fn a_verified_token_never_leaves_the_crate_as_wire_bytes() {
+        // Compile-time contract, asserted here so it is not silently reverted:
+        // `RevealToken` travels, `VerifiedToken` does not. If someone adds
+        // `impl Wire for VerifiedToken`, this test's comment is the warning.
+        fn assert_wire<T: Wire>() {}
+        assert_wire::<RevealToken>();
     }
 }

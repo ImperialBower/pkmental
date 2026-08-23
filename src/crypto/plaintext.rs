@@ -10,13 +10,13 @@
 //! crypto exists, and the real [`ElGamalCrypto`](super::ElGamalCrypto) swaps in
 //! with no engine changes.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use pkcore::card::Card;
 use rand::RngCore;
 
 use super::{CardCrypto, MpError};
+use crate::binding::{Binding, RevealCtx};
 use crate::event::Seat;
 
 /// A mock masked card: a plaintext [`Card`] behind a set of seat padlocks.
@@ -35,19 +35,38 @@ pub struct PlainToken {
     pub seat: Seat,
 }
 
-/// The mock backend. Hands out sequential seat ids on `keygen`.
-#[derive(Debug, Default)]
-pub struct PlaintextCrypto {
-    next_seat: Cell<Seat>,
+/// A [`PlainToken`] that has been checked against its author's seat.
+///
+/// The field is private and there is no public constructor, exactly as in the
+/// real backend — so the mock enforces the same "verify before you unmask"
+/// discipline and a test written against it ports unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlainVerifiedToken {
+    seat: Seat,
 }
+
+/// The mock backend. Stateless: the caller names the seat on `keygen`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlaintextCrypto;
 
 impl PlaintextCrypto {
     /// Construct the mock backend.
+    ///
+    /// # Examples
+    /// ```
+    /// use pkmental::{Binding, CardCrypto, PlaintextCrypto};
+    ///
+    /// let crypto = PlaintextCrypto::new();
+    /// let hand = Binding::new(1, 1);
+    /// let mut rng = ark_std::test_rng();
+    ///
+    /// let (sk, pk, proof) = crypto.keygen(&hand, 3, &mut rng);
+    /// assert_eq!((sk, pk), (3, 3));
+    /// assert!(crypto.verify_key(&pk, &hand, 3, &proof).is_ok());
+    /// ```
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            next_seat: Cell::new(0),
-        }
+        Self
     }
 }
 
@@ -57,18 +76,27 @@ impl CardCrypto for PlaintextCrypto {
     type AggregateKey = BTreeSet<Seat>;
     type MaskedCard = PlainMasked;
     type RevealToken = PlainToken;
+    type VerifiedToken = PlainVerifiedToken;
     type KeyProof = ();
     type MaskProof = ();
     type ShuffleProof = ();
 
-    fn keygen(&self, _rng: &mut impl RngCore) -> (Seat, Seat, ()) {
-        let seat = self.next_seat.get();
-        self.next_seat.set(seat + 1);
+    fn keygen(&self, _bind: &Binding, seat: Seat, _rng: &mut impl RngCore) -> (Seat, Seat, ()) {
         (seat, seat, ())
     }
 
-    fn verify_key(&self, _pk: &Seat, _proof: &()) -> Result<(), MpError> {
-        Ok(())
+    fn verify_key(
+        &self,
+        pk: &Seat,
+        _bind: &Binding,
+        seat: Seat,
+        _proof: &(),
+    ) -> Result<(), MpError> {
+        if *pk == seat {
+            Ok(())
+        } else {
+            Err(MpError::BadProof("key share seat mismatch"))
+        }
     }
 
     fn aggregate(&self, pks: &[Seat]) -> BTreeSet<Seat> {
@@ -128,6 +156,8 @@ impl CardCrypto for PlaintextCrypto {
         &self,
         _agg: &BTreeSet<Seat>,
         deck: &[PlainMasked],
+        _bind: &Binding,
+        _round: u32,
         rng: &mut impl RngCore,
     ) -> (Vec<PlainMasked>, ()) {
         let mut out = deck.to_vec();
@@ -146,6 +176,8 @@ impl CardCrypto for PlaintextCrypto {
         _agg: &BTreeSet<Seat>,
         _input: &[PlainMasked],
         _output: &[PlainMasked],
+        _bind: &Binding,
+        _round: u32,
         _proof: &(),
     ) -> Result<(), MpError> {
         Ok(())
@@ -156,6 +188,7 @@ impl CardCrypto for PlaintextCrypto {
         sk: &Seat,
         _pk: &Seat,
         _c: &PlainMasked,
+        _ctx: &RevealCtx,
         _rng: &mut impl RngCore,
     ) -> PlainToken {
         PlainToken { seat: *sk }
@@ -165,16 +198,21 @@ impl CardCrypto for PlaintextCrypto {
         &self,
         pk: &Seat,
         _c: &PlainMasked,
+        ctx: &RevealCtx,
         t: &PlainToken,
-    ) -> Result<(), MpError> {
-        if *pk == t.seat {
-            Ok(())
+    ) -> Result<PlainVerifiedToken, MpError> {
+        if *pk == t.seat && t.seat == ctx.seat {
+            Ok(PlainVerifiedToken { seat: t.seat })
         } else {
             Err(MpError::BadProof("reveal token seat mismatch"))
         }
     }
 
-    fn unmask(&self, c: &PlainMasked, tokens: &[PlainToken]) -> Result<PlainMasked, MpError> {
+    fn unmask(
+        &self,
+        c: &PlainMasked,
+        tokens: &[PlainVerifiedToken],
+    ) -> Result<PlainMasked, MpError> {
         let mut padlocks = c.padlocks.clone();
         for t in tokens {
             padlocks.remove(&t.seat);
@@ -190,34 +228,76 @@ impl CardCrypto for PlaintextCrypto {
 mod tests {
     use super::*;
 
+    fn hand() -> Binding {
+        Binding::new(1, 1)
+    }
+
     #[test]
-    fn keygen_hands_out_sequential_seats() {
+    fn keygen_uses_the_seat_the_caller_names() {
         let crypto = PlaintextCrypto::new();
         let mut rng = ark_std::test_rng();
-        let (s0, _, ()) = crypto.keygen(&mut rng);
-        let (s1, _, ()) = crypto.keygen(&mut rng);
-        assert_eq!((s0, s1), (0, 1));
+        let (sk, pk, ()) = crypto.keygen(&hand(), 4, &mut rng);
+        assert_eq!((sk, pk), (4, 4));
+    }
+
+    #[test]
+    fn key_share_claimed_by_the_wrong_seat_is_rejected() {
+        let crypto = PlaintextCrypto::new();
+        let mut rng = ark_std::test_rng();
+        let (_sk, pk, ()) = crypto.keygen(&hand(), 0, &mut rng);
+        assert_eq!(
+            crypto.verify_key(&pk, &hand(), 1, &()),
+            Err(MpError::BadProof("key share seat mismatch"))
+        );
     }
 
     #[test]
     fn hole_card_needs_owner_token() {
         let crypto = PlaintextCrypto::new();
         let mut rng = ark_std::test_rng();
-        let (s0, p0, ()) = crypto.keygen(&mut rng);
-        let (s1, p1, ()) = crypto.keygen(&mut rng);
+        let bind = hand();
+        let (s0, p0, ()) = crypto.keygen(&bind, 0, &mut rng);
+        let (s1, p1, ()) = crypto.keygen(&bind, 1, &mut rng);
         let agg = crypto.aggregate(&[p0, p1]);
         let card = pkcore::deck::DECK_ARRAY[3];
         let (masked, ()) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
         assert_eq!(masked.padlocks.len(), 2);
 
         // Only the other seat's token: still locked.
-        let other = crypto.reveal_token(&s1, &p1, &masked, &mut rng);
+        let ctx1 = RevealCtx::new(bind, 3, 1);
+        let other = crypto.reveal_token(&s1, &p1, &masked, &ctx1, &mut rng);
+        let other = crypto
+            .verify_reveal_token(&p1, &masked, &ctx1, &other)
+            .unwrap();
         let partial = crypto.unmask(&masked, &[other]).unwrap();
         assert_eq!(crypto.decode(&partial), Err(MpError::StillMasked));
 
         // Owner adds theirs: unlocked.
-        let own = crypto.reveal_token(&s0, &p0, &masked, &mut rng);
+        let ctx0 = RevealCtx::new(bind, 3, 0);
+        let own = crypto.reveal_token(&s0, &p0, &masked, &ctx0, &mut rng);
+        let own = crypto
+            .verify_reveal_token(&p0, &masked, &ctx0, &own)
+            .unwrap();
         let full = crypto.unmask(&masked, &[other, own]).unwrap();
         assert_eq!(crypto.decode(&full), Ok(card));
+    }
+
+    #[test]
+    fn a_token_presented_under_the_wrong_seat_never_verifies() {
+        let crypto = PlaintextCrypto::new();
+        let mut rng = ark_std::test_rng();
+        let bind = hand();
+        let (s0, p0, ()) = crypto.keygen(&bind, 0, &mut rng);
+        let (_s1, p1, ()) = crypto.keygen(&bind, 1, &mut rng);
+        let agg = crypto.aggregate(&[p0, p1]);
+        let card = pkcore::deck::DECK_ARRAY[3];
+        let (masked, ()) = crypto.mask(&agg, &crypto.encode(card), &mut rng);
+
+        let token = crypto.reveal_token(&s0, &p0, &masked, &RevealCtx::new(bind, 0, 0), &mut rng);
+        assert!(
+            crypto
+                .verify_reveal_token(&p1, &masked, &RevealCtx::new(bind, 0, 1), &token)
+                .is_err()
+        );
     }
 }

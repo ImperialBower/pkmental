@@ -23,15 +23,16 @@ pub enum InProcError {
 ///
 /// # Examples
 /// ```
-/// use pkmental::{Coordinator, InProcCoordinator};
-/// use pkmental::event::{SignedEvent, GENESIS};
+/// use pkmental::{Binding, Coordinator, InProcCoordinator};
+/// use pkmental::event::SignedEvent;
 /// use ed25519_dalek::SigningKey;
 ///
 /// let mut writer = InProcCoordinator::new();
 /// let mut reader = writer.subscribe();
 ///
 /// let key = SigningKey::from_bytes(&[7u8; 32]);
-/// let e = SignedEvent::create(0, writer.head(), 0, b"hi".to_vec(), &key);
+/// let hand = Binding::new(7, 1);
+/// let e = SignedEvent::create(0, writer.head(), 0, &hand, b"hi".to_vec(), &key);
 /// writer.publish(e).unwrap();
 ///
 /// assert_eq!(reader.next_event().unwrap().unwrap().seq, 0);
@@ -45,6 +46,15 @@ pub struct InProcCoordinator {
 
 impl InProcCoordinator {
     /// Create a fresh log with this node as its first reader.
+    ///
+    /// # Examples
+    /// ```
+    /// use pkmental::{Coordinator, InProcCoordinator};
+    ///
+    /// let node = InProcCoordinator::new();
+    /// assert!(node.is_empty());
+    /// assert_eq!(node.head(), pkmental::event::GENESIS);
+    /// ```
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -54,6 +64,26 @@ impl InProcCoordinator {
     }
 
     /// Attach another node to the *same* log, with its own cursor at the start.
+    ///
+    /// Every subscriber replays the whole log from the beginning, which is what
+    /// makes each peer's state a deterministic fold over the same events.
+    ///
+    /// # Examples
+    /// ```
+    /// use ed25519_dalek::SigningKey;
+    /// use pkmental::{Binding, Coordinator, InProcCoordinator, SignedEvent};
+    ///
+    /// let mut writer = InProcCoordinator::new();
+    /// let key = SigningKey::from_bytes(&[3u8; 32]);
+    /// let hand = Binding::new(7, 1);
+    /// writer
+    ///     .publish(SignedEvent::create(0, writer.head(), 0, &hand, b"x".to_vec(), &key))
+    ///     .unwrap();
+    ///
+    /// // A late joiner still sees the event already in the log.
+    /// let mut late = writer.subscribe();
+    /// assert_eq!(late.next_event().unwrap().unwrap().seq, 0);
+    /// ```
     #[must_use]
     pub fn subscribe(&self) -> Self {
         Self {
@@ -63,12 +93,36 @@ impl InProcCoordinator {
     }
 
     /// Total number of events in the shared log.
+    ///
+    /// This counts the *whole* log, not the events this node has replayed.
+    ///
+    /// # Examples
+    /// ```
+    /// use ed25519_dalek::SigningKey;
+    /// use pkmental::{Binding, Coordinator, InProcCoordinator, SignedEvent};
+    ///
+    /// let mut node = InProcCoordinator::new();
+    /// assert_eq!(node.len(), 0);
+    ///
+    /// let key = SigningKey::from_bytes(&[3u8; 32]);
+    /// let hand = Binding::new(7, 1);
+    /// node.publish(SignedEvent::create(0, node.head(), 0, &hand, b"x".to_vec(), &key))
+    ///     .unwrap();
+    /// assert_eq!(node.len(), 1);
+    /// ```
     #[must_use]
     pub fn len(&self) -> usize {
         self.log.borrow().len()
     }
 
     /// Whether the shared log is empty.
+    ///
+    /// # Examples
+    /// ```
+    /// use pkmental::InProcCoordinator;
+    ///
+    /// assert!(InProcCoordinator::new().is_empty());
+    /// ```
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.log.borrow().is_empty()
@@ -116,6 +170,10 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
 
+    fn hand() -> crate::Binding {
+        crate::Binding::new(7, 1)
+    }
+
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
@@ -123,7 +181,7 @@ mod tests {
     #[test]
     fn broken_chain_is_rejected() {
         let mut c = InProcCoordinator::new();
-        let bad = SignedEvent::create(0, [9u8; 32], 0, b"x".to_vec(), &key(1));
+        let bad = SignedEvent::create(0, [9u8; 32], 0, &hand(), b"x".to_vec(), &key(1));
         assert_eq!(c.publish(bad), Err(InProcError::BrokenChain));
     }
 
@@ -132,9 +190,9 @@ mod tests {
         let mut writer = InProcCoordinator::new();
         let mut reader = writer.subscribe();
 
-        let e0 = SignedEvent::create(0, writer.head(), 0, b"a".to_vec(), &key(1));
+        let e0 = SignedEvent::create(0, writer.head(), 0, &hand(), b"a".to_vec(), &key(1));
         writer.publish(e0).unwrap();
-        let e1 = SignedEvent::create(1, writer.head(), 1, b"b".to_vec(), &key(2));
+        let e1 = SignedEvent::create(1, writer.head(), 1, &hand(), b"b".to_vec(), &key(2));
         writer.publish(e1).unwrap();
 
         let g0 = reader.next_event().unwrap().unwrap();

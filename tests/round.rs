@@ -9,10 +9,13 @@
 
 use pkcore::card::Card;
 use pkcore::deck::DECK_ARRAY;
-use pkmental::crypto::{MaskedCard, RevealToken};
-use pkmental::{CardCrypto, ElGamalCrypto, MpError, RevealTarget};
+use pkmental::crypto::{MaskedCard, VerifiedToken};
+use pkmental::{Binding, CardCrypto, ElGamalCrypto, MpError, RevealCtx, RevealTarget};
 
 const N: usize = 2; // heads-up
+
+/// Every proof in this round belongs to this one hand at this one table.
+const HAND: Binding = Binding::new(7, 1);
 
 /// Build a fully masked, verifiably shuffled deck under the aggregate key.
 /// Every shuffle proof is checked, exactly as every peer would.
@@ -27,10 +30,13 @@ fn masked_shuffled_deck(
         .map(|&c| crypto.mask(agg, &crypto.encode(c), rng).0)
         .collect();
     // Step 2: each seat shuffles in turn; every peer verifies each proof.
-    for _seat in 0..N {
-        let (next, proof) = crypto.shuffle(agg, &deck, rng);
+    // `round` is the shuffle's position in that order, so seat 1 cannot replay
+    // seat 0's proof.
+    for round in 0..N {
+        let round = u32::try_from(round).expect("N fits a u32");
+        let (next, proof) = crypto.shuffle(agg, &deck, &HAND, round, rng);
         crypto
-            .verify_shuffle(agg, &deck, &next, &proof)
+            .verify_shuffle(agg, &deck, &next, &HAND, round, &proof)
             .expect("shuffle verifies");
         deck = next;
     }
@@ -49,19 +55,24 @@ fn reveal(
     rng: &mut impl rand::RngCore,
 ) -> Card {
     let card = &deck[slot];
+    let slot_id = u32::try_from(slot).expect("a deck slot fits a u32");
 
     let contributors: Vec<usize> = match target {
         RevealTarget::ToAll => (0..N).collect(),
         RevealTarget::ToSeat(j) => (0..N).filter(|&s| s != j as usize).collect(),
     };
 
-    let mut tokens: Vec<RevealToken> = Vec::new();
+    // Only *verified* tokens reach `unmask` — the type system sees to it.
+    let mut tokens: Vec<VerifiedToken> = Vec::new();
     for &s in &contributors {
-        let t = crypto.reveal_token(&sks[s], &pks[s], card, rng);
-        crypto
-            .verify_reveal_token(&pks[s], card, &t)
-            .expect("token verifies");
-        tokens.push(t);
+        let seat = u8::try_from(s).expect("a seat index fits a u8");
+        let ctx = RevealCtx::new(HAND, slot_id, seat);
+        let t = crypto.reveal_token(&sks[s], &pks[s], card, &ctx, rng);
+        tokens.push(
+            crypto
+                .verify_reveal_token(&pks[s], card, &ctx, &t)
+                .expect("token verifies"),
+        );
     }
 
     if let RevealTarget::ToSeat(j) = target {
@@ -70,8 +81,13 @@ fn reveal(
         let partial = crypto.unmask(card, &tokens).expect("partial unmask");
         assert_eq!(crypto.decode(&partial), Err(MpError::StillMasked));
         // Recipient adds their own token and finishes privately.
-        let own = crypto.reveal_token(&sks[j as usize], &pks[j as usize], card, rng);
-        tokens.push(own);
+        let ctx = RevealCtx::new(HAND, slot_id, j);
+        let own = crypto.reveal_token(&sks[j as usize], &pks[j as usize], card, &ctx, rng);
+        tokens.push(
+            crypto
+                .verify_reveal_token(&pks[j as usize], card, &ctx, &own)
+                .expect("own token verifies"),
+        );
     }
 
     let full = crypto.unmask(card, &tokens).expect("full unmask");
@@ -86,9 +102,12 @@ fn two_seat_deal_and_reveal() {
     // Step 0: keys + aggregate, each key proof verified.
     let mut sks = Vec::new();
     let mut pks = Vec::new();
-    for _ in 0..N {
-        let (sk, pk, proof) = crypto.keygen(&mut rng);
-        crypto.verify_key(&pk, &proof).expect("key verifies");
+    for seat in 0..N {
+        let seat = u8::try_from(seat).expect("a seat index fits a u8");
+        let (sk, pk, proof) = crypto.keygen(&HAND, seat, &mut rng);
+        crypto
+            .verify_key(&pk, &HAND, seat, &proof)
+            .expect("key verifies");
         sks.push(sk);
         pks.push(pk);
     }

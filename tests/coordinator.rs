@@ -7,7 +7,10 @@ use std::collections::HashMap;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use pkmental::event::{Seat, SignedEvent};
-use pkmental::{Coordinator, InProcCoordinator};
+use pkmental::{Binding, Coordinator, InProcCoordinator};
+
+/// The one hand every event in these tests belongs to.
+const HAND: Binding = Binding::new(7, 1);
 
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -26,9 +29,9 @@ fn peers_replay_ordered_signed_and_chained() {
     let mut reader = writer.subscribe();
 
     // Seat 0 then seat 1 each publish, chaining onto the live head.
-    let e0 = SignedEvent::create(0, writer.head(), 0, b"shuffle".to_vec(), &keys[&0]);
+    let e0 = SignedEvent::create(0, writer.head(), 0, &HAND, b"shuffle".to_vec(), &keys[&0]);
     writer.publish(e0).unwrap();
-    let e1 = SignedEvent::create(1, writer.head(), 1, b"reveal".to_vec(), &keys[&1]);
+    let e1 = SignedEvent::create(1, writer.head(), 1, &HAND, b"reveal".to_vec(), &keys[&1]);
     writer.publish(e1).unwrap();
 
     // The reader replays in order, verifying each author's signature and that
@@ -38,7 +41,7 @@ fn peers_replay_ordered_signed_and_chained() {
     while let Some(ev) = reader.next_event().unwrap() {
         assert_eq!(ev.prev_hash, prev, "event chains onto the prior head");
         let vk = directory.get(&ev.author).expect("known author");
-        assert!(ev.verify(vk), "author signature verifies");
+        assert!(ev.verify(&HAND, vk), "author signature verifies");
         prev = ev.chain_hash();
         seen += 1;
     }
@@ -53,10 +56,32 @@ fn forged_signature_is_detected_on_replay() {
 
     let mut node = InProcCoordinator::new();
     // The attacker signs an event but claims to be seat 0.
-    let forged = SignedEvent::create(0, node.head(), 0, b"i am seat 0".to_vec(), &attacker);
+    let forged = SignedEvent::create(0, node.head(), 0, &HAND, b"i am seat 0".to_vec(), &attacker);
     node.publish(forged).unwrap();
 
     let ev = node.next_event().unwrap().unwrap();
     // Verified against seat 0's *real* key, the forgery is rejected.
-    assert!(!ev.verify(&real.verifying_key()));
+    assert!(!ev.verify(&HAND, &real.verifying_key()));
+}
+
+#[test]
+fn an_event_from_a_previous_hand_is_rejected_on_replay() {
+    let key = signing_key(10);
+    let mut node = InProcCoordinator::new();
+
+    // A perfectly valid event — from last hand.
+    let stale = SignedEvent::create(
+        0,
+        node.head(),
+        0,
+        &Binding::new(7, 0),
+        b"reveal".to_vec(),
+        &key,
+    );
+    node.publish(stale).unwrap();
+
+    let ev = node.next_event().unwrap().unwrap();
+    // The signature is genuine; the hand is not this one.
+    assert!(ev.verify(&Binding::new(7, 0), &key.verifying_key()));
+    assert!(!ev.verify(&HAND, &key.verifying_key()));
 }

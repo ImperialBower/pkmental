@@ -21,19 +21,22 @@ use pkcore::card::Card;
 use pkcore::deck::DECK_ARRAY;
 use rand::RngCore;
 
-use pkmental::crypto::{AggregateKey, MaskedCard, PublicKey, RevealToken, SecretKey};
+use pkmental::crypto::{AggregateKey, MaskedCard, PublicKey, SecretKey, VerifiedToken};
 use pkmental::event::{GENESIS, Hash};
 use pkmental::{
-    CardCrypto, Coordinator, ElGamalCrypto, EventPayload, InProcCoordinator, MpError, RevealTarget,
-    Seat, SignedEvent,
+    Binding, CardCrypto, Coordinator, ElGamalCrypto, EventPayload, InProcCoordinator, MpError,
+    RevealCtx, RevealTarget, Seat, SignedEvent,
 };
 
 /// Seats at the table. Heads-up.
 const N: usize = 2;
 /// Deck slot dealt to seat 0 as a hole card (revealed to one).
-const HOLE_SLOT: usize = 0;
+const HOLE_SLOT: u32 = 0;
 /// Deck slot turned face up on the board (revealed to all).
-const BOARD_SLOT: usize = 5;
+const BOARD_SLOT: u32 = 5;
+/// The one hand every event and every proof in this test belongs to. Nothing
+/// produced here verifies anywhere else.
+const HAND: Binding = Binding::new(7, 1);
 
 /// The concrete payload type: real `ElGamal` crypto, unit engine action.
 type Payload = EventPayload<ElGamalCrypto>;
@@ -59,8 +62,10 @@ struct Node {
     shares: BTreeMap<Seat, PublicKey>,
     agg: Option<AggregateKey>,
     deck: Vec<MaskedCard>,
-    /// `(slot, seat)` to that seat's published reveal token for that slot.
-    tokens: BTreeMap<(usize, Seat), RevealToken>,
+    /// `(slot, seat)` to that seat's reveal token for that slot — stored only
+    /// *after* this node checked its proof, which is why the value type is
+    /// [`VerifiedToken`] and not the wire form.
+    tokens: BTreeMap<(u32, Seat), VerifiedToken>,
     /// Engine-bound actions this node replayed, in log order.
     actions: Vec<()>,
 }
@@ -74,7 +79,7 @@ impl Node {
         rng: &mut impl RngCore,
     ) -> Self {
         let crypto = ElGamalCrypto::new();
-        let (sk, pk, key_proof) = crypto.keygen(rng);
+        let (sk, pk, key_proof) = crypto.keygen(&HAND, seat, rng);
         Self {
             seat,
             signing,
@@ -97,7 +102,14 @@ impl Node {
     fn publish(&mut self, payload: &Payload) {
         let bytes = payload.to_bytes();
         let seq = u64::try_from(self.coord.len()).expect("log length fits a u64");
-        let event = SignedEvent::create(seq, self.coord.head(), self.seat, bytes, &self.signing);
+        let event = SignedEvent::create(
+            seq,
+            self.coord.head(),
+            self.seat,
+            &HAND,
+            bytes,
+            &self.signing,
+        );
         self.coord.publish(event).expect("event chains onto head");
     }
 
@@ -116,8 +128,8 @@ impl Node {
                 .get(&event.author)
                 .expect("event author is a known seat");
             assert!(
-                event.verify(vk),
-                "seat {}: signature of event {} must verify",
+                event.verify(&HAND, vk),
+                "seat {}: signature of event {} must verify in this hand",
                 self.seat,
                 event.seq
             );
@@ -135,7 +147,7 @@ impl Node {
             EventPayload::KeyShare { seat, pk, proof } => {
                 assert_eq!(seat, author, "a seat may only publish its own key share");
                 self.crypto
-                    .verify_key(&pk, &proof)
+                    .verify_key(&pk, &HAND, seat, &proof)
                     .expect("Schnorr key proof verifies");
                 self.shares.insert(seat, pk);
             }
@@ -155,8 +167,10 @@ impl Node {
                 let agg = self
                     .agg
                     .expect("aggregate key established before shuffling");
+                // Round-robin: seat `s` shuffles at round `s`, so a proof
+                // cannot be lifted to another point in the order.
                 self.crypto
-                    .verify_shuffle(&agg, &self.deck, &deck, &proof)
+                    .verify_shuffle(&agg, &self.deck, &deck, &HAND, u32::from(seat), &proof)
                     .expect("shuffle proof verifies against the previous deck");
                 self.deck = deck;
             }
@@ -165,13 +179,25 @@ impl Node {
             } => {
                 assert_eq!(seat, author, "a seat may only publish its own token");
                 let pk = self.shares[&seat];
-                self.crypto
-                    .verify_reveal_token(&pk, &self.deck[slot], &token)
+                let verified = self
+                    .crypto
+                    .verify_reveal_token(
+                        &pk,
+                        &self.deck[Self::at(slot)],
+                        &RevealCtx::new(HAND, slot, seat),
+                        &token,
+                    )
                     .expect("Chaum-Pedersen reveal token verifies");
-                self.tokens.insert((slot, seat), token);
+                self.tokens.insert((slot, seat), verified);
             }
             EventPayload::Action(action) => self.actions.push(action),
         }
+    }
+
+    /// A deck slot as a `Vec` index. Slots are `u32` on the wire so the proof
+    /// transcripts are byte-identical on 32- and 64-bit platforms.
+    fn at(slot: u32) -> usize {
+        usize::try_from(slot).expect("a deck slot fits a usize")
     }
 
     /// Step 1's deck: 52 trivial encryptions, identical for every peer.
@@ -197,7 +223,9 @@ impl Node {
 
     fn publish_shuffle(&mut self, rng: &mut impl RngCore) {
         let agg = self.agg.expect("aggregate key established");
-        let (deck, proof) = self.crypto.shuffle(&agg, &self.deck, rng);
+        let (deck, proof) = self
+            .crypto
+            .shuffle(&agg, &self.deck, &HAND, u32::from(self.seat), rng);
         let payload = EventPayload::Shuffle {
             seat: self.seat,
             deck,
@@ -206,10 +234,14 @@ impl Node {
         self.publish(&payload);
     }
 
-    fn publish_reveal(&mut self, slot: usize, target: RevealTarget, rng: &mut impl RngCore) {
-        let token = self
-            .crypto
-            .reveal_token(&self.sk, &self.pk, &self.deck[slot], rng);
+    fn publish_reveal(&mut self, slot: u32, target: RevealTarget, rng: &mut impl RngCore) {
+        let token = self.crypto.reveal_token(
+            &self.sk,
+            &self.pk,
+            &self.deck[Self::at(slot)],
+            &RevealCtx::new(HAND, slot, self.seat),
+            rng,
+        );
         let payload = EventPayload::Reveal {
             seat: self.seat,
             slot,
@@ -234,20 +266,27 @@ impl Node {
     ///
     /// This is the honest test of secrecy — a node can only ever use its own
     /// secret share and whatever its peers chose to publish.
-    fn open(&self, slot: usize, rng: &mut impl RngCore) -> Result<Card, MpError> {
-        let mut tokens: Vec<RevealToken> = self
+    fn open(&self, slot: u32, rng: &mut impl RngCore) -> Result<Card, MpError> {
+        let card = &self.deck[Self::at(slot)];
+        let mut tokens: Vec<VerifiedToken> = self
             .tokens
             .iter()
             .filter(|((token_slot, _), _)| *token_slot == slot)
-            .map(|(_, token)| token.clone())
+            .map(|(_, token)| *token)
             .collect();
         if !self.tokens.contains_key(&(slot, self.seat)) {
+            // Its own share: minted locally, but still passed through
+            // `verify_reveal_token` — `unmask` accepts nothing else.
+            let ctx = RevealCtx::new(HAND, slot, self.seat);
+            let own = self
+                .crypto
+                .reveal_token(&self.sk, &self.pk, card, &ctx, rng);
             tokens.push(
                 self.crypto
-                    .reveal_token(&self.sk, &self.pk, &self.deck[slot], rng),
+                    .verify_reveal_token(&self.pk, card, &ctx, &own)?,
             );
         }
-        let opened = self.crypto.unmask(&self.deck[slot], &tokens)?;
+        let opened = self.crypto.unmask(card, &tokens)?;
         self.crypto.decode(&opened)
     }
 }
@@ -389,7 +428,7 @@ fn a_tampered_crypto_payload_is_caught_on_replay() {
 
     let vk = nodes[1].directory[&0];
     assert!(
-        !event.verify(&vk),
+        !event.verify(&HAND, &vk),
         "a flipped payload byte breaks the author's signature"
     );
 }
@@ -398,7 +437,7 @@ fn a_tampered_crypto_payload_is_caught_on_replay() {
 fn trailing_bytes_after_a_payload_are_rejected() {
     let mut rng = ark_std::test_rng();
     let crypto = ElGamalCrypto::new();
-    let (_sk, pk, proof) = crypto.keygen(&mut rng);
+    let (_sk, pk, proof) = crypto.keygen(&HAND, 0, &mut rng);
 
     let payload: Payload = EventPayload::KeyShare { seat: 0, pk, proof };
     let mut bytes = payload.to_bytes();

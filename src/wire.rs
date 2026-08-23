@@ -125,6 +125,21 @@ impl Wire for u64 {
     }
 }
 
+impl Wire for u32 {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+
+    fn read(input: &mut &[u8]) -> Result<Self, WireError> {
+        let bytes = take(input, 4)?;
+        // `take` returned exactly 4 bytes, so the conversion cannot fail.
+        let array: [u8; 4] = bytes
+            .try_into()
+            .map_err(|_| WireError::Malformed("u32 length"))?;
+        Ok(Self::from_le_bytes(array))
+    }
+}
+
 impl Wire for usize {
     fn write(&self, out: &mut Vec<u8>) {
         (*self as u64).write(out);
@@ -212,6 +227,12 @@ mod tests {
     fn u8_round_trips() {
         round_trip(&0u8);
         round_trip(&255u8);
+    }
+
+    #[test]
+    fn u32_round_trips() {
+        round_trip(&0u32);
+        round_trip(&u32::MAX);
     }
 
     #[test]
