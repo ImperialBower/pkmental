@@ -15,7 +15,7 @@ two.
 > Mental poker is the 1979 question of Shamir, Rivest & Adleman: *can we play a
 > fair card game with no trusted dealer?* `pkmental` answers it for `pkcore`'s
 > deterministic engine. Implements the design in
-> [`pkcore/docs/EPIC-79_Mental_Poker.md`](https://github.com/ImperialBower/pkcore/blob/main/docs/EPIC-79_Mental_Poker.md)
+> [`pkcore/docs/epics/EPIC-79_Mental_Poker.md`](https://github.com/ImperialBower/pkcore/blob/main/docs/epics/EPIC-79_Mental_Poker.md)
 > and its source analysis.
 
 ## The two seams
