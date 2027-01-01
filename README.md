@@ -74,7 +74,7 @@ is fine for a 52-card deck.
 
 ## Run it
 
-Requires Rust ≥ 1.94.1 (edition 2024), matching `pkcore`.
+Requires Rust ≥ 1.100.1 (edition 2024), matching `pkcore`.
 
 ```bash
 cargo test                 # all unit, doc, and integration tests

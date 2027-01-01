@@ -27,8 +27,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.94.1 is the crate's declared `rust-version` (edition 2024).
-        rust: [beta, stable, 1.94.1]
+        # 1.100.1 is the crate's declared `rust-version` (edition 2024).
+        rust: [beta, stable, 1.100.1]
         include:
           - rust: nightly
     timeout-minutes: 45

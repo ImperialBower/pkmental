@@ -245,7 +245,7 @@ mod tests {
     fn unit_round_trips_and_writes_nothing() {
         let mut bytes = Vec::new();
         ().write(&mut bytes);
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, [] as [u8; 0]);
         round_trip(&());
     }
 

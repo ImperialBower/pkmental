@@ -2,7 +2,7 @@
 name = "pkmental"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94.1"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 description = "Trustless serverless mental poker for pkcore: a Barnett–Smart threshold-ElGamal card layer (CardCrypto) and a signed, hash-linked event log (Coordinator), keeping the pkcore engine crypto-free."
 repository = "https://github.com/ImperialBower/pkmental"
