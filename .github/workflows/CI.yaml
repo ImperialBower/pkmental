@@ -1,15 +1,5 @@
 name: CI
 
-# `pkmental` depends on its sibling `pkcore` by path (`../pkcore` in Cargo.toml),
-# and `pkcore` is NOT published to crates.io. Every job therefore checks out BOTH
-# repositories side by side and runs cargo from inside `pkmental/`, reproducing
-# the layout a developer has locally:
-#
-#   <workspace>/pkmental   <- this repo
-#   <workspace>/pkcore     <- the sibling the path dependency resolves to
-#
-# Both repos are public, so no token is needed for the second checkout.
-
 on:
   push:
   pull_request:
@@ -34,18 +24,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: pkmental
-      - uses: actions/checkout@v7
-        with:
-          repository: ImperialBower/pkcore
-          path: pkcore
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{matrix.rust}}
           components: rust-src
       - run: cargo test --all
-        working-directory: pkmental
         env:
           RUSTFLAGS: ${{matrix.rustflags}} ${{env.RUSTFLAGS}}
 
@@ -55,19 +38,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: pkmental
-      - uses: actions/checkout@v7
-        with:
-          repository: ImperialBower/pkcore
-          path: pkcore
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
           components: clippy, rust-src
       # --all-targets so tests and integration tests are linted too, not just the lib.
       - run: cargo clippy --all-targets -- -Dclippy::all -Dclippy::pedantic
-        working-directory: pkmental
 
   fmt:
     name: Fmt
@@ -75,16 +51,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: pkmental
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
           components: rustfmt, rust-src
-      # `cargo fmt` parses sources only — it never resolves dependencies, so this
-      # job does not need the pkcore checkout.
       - run: cargo fmt --all -- --check
-        working-directory: pkmental
 
   doc:
     name: Doc
@@ -92,18 +63,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: pkmental
-      - uses: actions/checkout@v7
-        with:
-          repository: ImperialBower/pkcore
-          path: pkcore
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
           components: rust-docs, rust-src
       - run: cargo doc --no-deps --document-private-items
-        working-directory: pkmental
         env:
           RUSTDOCFLAGS: "-D warnings"
 
@@ -113,12 +77,4 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: pkmental
-      - uses: actions/checkout@v7
-        with:
-          repository: ImperialBower/pkcore
-          path: pkcore
       - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          manifest-path: pkmental/Cargo.toml

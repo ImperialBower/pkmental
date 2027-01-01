@@ -8,19 +8,10 @@ jobs:
     name: SecurityAudit
     runs-on: ubuntu-latest
     steps:
-      # pkcore is an unpublished path dependency (`../pkcore`), so it has to be
-      # checked out alongside; see the header of CI.yaml.
       - uses: actions/checkout@v7
-        with:
-          path: pkmental
-      - uses: actions/checkout@v7
-        with:
-          repository: ImperialBower/pkcore
-          path: pkcore
       - uses: taiki-e/install-action@cargo-deny
       - name: Scan for vulnerabilities
         run: cargo deny check advisories
-        working-directory: pkmental
 
 # Not supported with Rust 2024 Edition
 # https://github.com/kbknapp/cargo-outdated/issues/419
