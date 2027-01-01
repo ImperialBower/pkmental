@@ -33,10 +33,10 @@ jobs:
           - rust: nightly
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           path: pkmental
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: ImperialBower/pkcore
           path: pkcore
@@ -54,10 +54,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           path: pkmental
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: ImperialBower/pkcore
           path: pkcore
@@ -74,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           path: pkmental
       - uses: dtolnay/rust-toolchain@master
@@ -91,10 +91,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           path: pkmental
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: ImperialBower/pkcore
           path: pkcore
@@ -112,10 +112,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           path: pkmental
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: ImperialBower/pkcore
           path: pkcore
